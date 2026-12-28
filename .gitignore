@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environments
+.env
+.venv
+env/
+venv/
+ENV/
+
+# Data Cache (마스터 데이터 및 최신 요약 캐시는 클라우드 즉시 부팅을 위해 git에 포함)
+*.csv
+!stock_master_data.csv
+!cache/stock_returns_*.csv
+
+# Streamlit
+# Streamlit secrets (config.toml은 다크 테마 적용을 위해 git에 포함)
+.streamlit/secrets.toml
+!.streamlit/config.toml
