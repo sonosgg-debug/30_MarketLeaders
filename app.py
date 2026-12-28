@@ -319,6 +319,17 @@ def get_cached_stock_history(code: str, market: str, months: int = 12):
         return pd.DataFrame(), pd.DataFrame(), 0.0, {}
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def get_cached_investor_flow(code: str, months: int = 6):
+    try:
+        fn = getattr(data_loader, "load_investor_flow", None)
+        if fn:
+            return fn(code=code, months=months)
+    except Exception as e:
+        print(f"[app] get_cached_investor_flow 오류: {e}")
+    return pd.DataFrame(), {}
+
+
 # ==========================================
 # 4. 세션 상태 초기화
 # ==========================================
@@ -350,13 +361,19 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
 
-    # 중앙 SQLite DB / KIS 토큰 연동 상태 배지
+    # 중앙 SQLite DB / Parquet / KIS 토큰 연동 상태 배지
     db_status = getattr(data_loader, "get_db_status", lambda: {"connected": False, "date": None})()
+    pq_status = getattr(data_loader, "get_parquet_status", lambda: {"available": False, "hist_count": 0, "flow_count": 0})()
     kis_status = getattr(data_loader, "get_kis_token_status", lambda: {"available": False})()
     db_color = "#10b981" if db_status.get("connected") else "#64748b"
     db_text = "🟢 서버 캐시 DB 연동" if db_status.get("connected") else "⚪ 로컬 마스터 캐시 모드"
     db_date_str = f"| {db_status.get('date')}" if db_status.get("connected") and db_status.get("date") else ""
-    kis_html = "<div style='font-size: 0.75rem; color: #38bdf8; margin-top: 2px;'>🔑 KIS 공용 토큰 연동 활성</div>" if kis_status.get("available") else ""
+    pq_html = (
+        f"<div style='font-size: 0.74rem; color: #a78bfa; margin-top: 3px;'>📦 Parquet 일봉({pq_status.get('hist_count', 0):,})·수급({pq_status.get('flow_count', 0):,}) 연동</div>"
+        if pq_status.get("available")
+        else ""
+    )
+    kis_html = "<div style='font-size: 0.74rem; color: #38bdf8; margin-top: 2px;'>🔑 KIS 공용 토큰 연동 활성</div>" if kis_status.get("available") else ""
 
     st.markdown(
         f"""
@@ -365,6 +382,7 @@ with st.sidebar:
                 <span>{db_text}</span>
                 <span style='color: #94a3b8; font-size: 0.72rem;'>{db_date_str}</span>
             </div>
+            {pq_html}
             {kis_html}
         </div>
         """,
@@ -1048,6 +1066,7 @@ chosen_market = str(target_row["시장"])
 
 with st.spinner(f"'{chosen_name}({chosen_code})' 시계열 주가 및 벤치마크 비교 데이터를 불러오는 중..."):
     df_hist, df_bm, mdd_val, stats = get_cached_stock_history(chosen_code, chosen_market, months=chart_months)
+    df_flow, flow_summary = get_cached_investor_flow(chosen_code, months=min(chart_months, 12))
 
 # 6열 상세 지표 카드
 with st.container(border=True):
@@ -1299,6 +1318,64 @@ with col_c4:
     )
     st.plotly_chart(fig4, use_container_width=True)
 
+# [차트 5] 투자자별 누적 수급 추이 (Parquet 수급 데이터 보유 종목)
+if not df_flow.empty and flow_summary:
+    fig5 = go.Figure()
+    flow_dates = [d.strftime("%Y-%m-%d") for d in df_flow.index]
+    for col_key, label_txt, line_clr, line_w, line_dash in [
+        ("frgn_cum", "외국인 누적", "#ef4444", 2.2, "solid"),
+        ("orgn_cum", "기관 누적", "#f59e0b", 2.2, "solid"),
+        ("ind_cum", "개인 누적", "#38bdf8", 1.6, "dot"),
+        ("penfnd_cum", "연기금 누적", "#10b981", 1.5, "dash"),
+        ("samo_cum", "사모펀드 누적", "#a855f7", 1.4, "dashdot"),
+    ]:
+        if col_key in df_flow.columns:
+            fig5.add_trace(
+                go.Scatter(
+                    x=flow_dates,
+                    y=df_flow[col_key],
+                    mode="lines",
+                    name=label_txt,
+                    line=dict(color=line_clr, width=line_w, dash=line_dash),
+                    hovertemplate="%{y:+,.1f}억",
+                )
+            )
+
+    f5d = flow_summary.get("frgn_5d", 0.0)
+    o5d = flow_summary.get("orgn_5d", 0.0)
+    f20d = flow_summary.get("frgn_20d", 0.0)
+    o20d = flow_summary.get("orgn_20d", 0.0)
+    flow_dt = flow_summary.get("latest_date", "")
+
+    fig5.update_layout(
+        template="plotly_dark",
+        paper_bgcolor=STANDARD_CHART_THEME["paper_bgcolor"],
+        plot_bgcolor=STANDARD_CHART_THEME["plot_bgcolor"],
+        title=dict(
+            text=(
+                f"<b>🏦 투자자별 누적 순매수 추이 ({chosen_name} · 기준일 {flow_dt})</b>"
+                f"<br><span style='font-size:11px; color:#94a3b8;'>최근 5일: 외국인 {f5d:+,.1f}억 / 기관 {o5d:+,.1f}억 &nbsp;|&nbsp; 최근 20일: 외국인 {f20d:+,.1f}억 / 기관 {o20d:+,.1f}억</span>"
+            ),
+            font=dict(color=STANDARD_CHART_THEME["text_main"], size=13),
+            x=0.5,
+            xanchor="center",
+        ),
+        hovermode="x unified",
+        hoverlabel=dict(bgcolor=STANDARD_CHART_THEME["hover_bg"], bordercolor=STANDARD_CHART_THEME["hover_border"], font=dict(color="#FFFFFF", size=12)),
+        margin=dict(l=50, r=25, t=68, b=35),
+        height=340,
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="center", x=0.5, font=dict(size=11)),
+        xaxis=dict(gridcolor=STANDARD_CHART_THEME["grid_color"], tickformat="%Y-%m-%d", hoverformat="%Y-%m-%d"),
+        yaxis=dict(
+            title="누적 순매수 (억 원)",
+            gridcolor=STANDARD_CHART_THEME["grid_color"],
+            zeroline=True,
+            zerolinecolor="#64748b",
+            tickformat="+,.0f",
+        ),
+    )
+    st.plotly_chart(fig5, use_container_width=True)
+
 
 # ==========================================
 # 12. 전문가 종합 종목 진단 카드 (3열)
@@ -1353,14 +1430,29 @@ with col_d2:
         st.markdown("<div class='subsection-header'><span>💧</span> 유동성 및 수급 활성도 진단</div>", unsafe_allow_html=True)
         if tval_eok >= 1000:
             liq_badge = "<span class='badge-bull'>초대형 시장 자금 집중</span>"
-            liq_desc = f"일일 거래대금 **{tval_eok:,.1f}억 원** (시총 대비 회전율 **{turnover_pct:.2f}%**)으로 기관·외국인 및 시장 주도 자금이 강하게 집중되고 있습니다."
+            liq_desc = f"일일 거래대금 **{tval_eok:,.1f}억 원** (회전율 **{turnover_pct:.2f}%**)으로 시장 주도 자금이 집중되고 있습니다."
         elif tval_eok >= 100:
             liq_badge = "<span class='badge-neutral'>우수한 매매 유동성</span>"
-            liq_desc = f"일일 거래대금 **{tval_eok:,.1f}억 원** (회전율 **{turnover_pct:.2f}%**)으로 슬리피지 부담 없이 원활한 진입·청산이 가능한 종목입니다."
+            liq_desc = f"일일 거래대금 **{tval_eok:,.1f}억 원** (회전율 **{turnover_pct:.2f}%**)으로 원활한 진입·청산이 가능합니다."
         else:
             liq_badge = "<span class='badge-gold'>중소형·저유동성 주의</span>"
-            liq_desc = f"일일 거래대금이 **{tval_eok:,.1f}억 원** (회전율 **{turnover_pct:.2f}%**) 수준입니다. 호가 공백이 발생할 수 있으므로 지정가 분할 매매를 권장합니다."
-        st.markdown(f"{liq_badge}<br><br>{liq_desc}", unsafe_allow_html=True)
+            liq_desc = f"일일 거래대금 **{tval_eok:,.1f}억 원** (회전율 **{turnover_pct:.2f}%**)으로 지정가 분할 매매를 권장합니다."
+
+        flow_extra = ""
+        if flow_summary:
+            f20 = flow_summary.get("frgn_20d", 0.0)
+            o20 = flow_summary.get("orgn_20d", 0.0)
+            if f20 > 0 and o20 > 0:
+                flow_tag = "🔥 **외국인·기관 쌍끌이 매집**"
+            elif f20 > 0 and o20 <= 0:
+                flow_tag = "🌐 **외국인 중심 매집**"
+            elif f20 <= 0 and o20 > 0:
+                flow_tag = "🏛️ **기관 중심 매집**"
+            else:
+                flow_tag = "❄️ **외국인·기관 동반 순매도 주의**"
+            flow_extra = f"<br><br>{flow_tag} (20일 누적: 외국인 `{f20:+,.1f}억` / 기관 `{o20:+,.1f}억`)"
+
+        st.markdown(f"{liq_badge}<br><br>{liq_desc}{flow_extra}", unsafe_allow_html=True)
 
 with col_d3:
     with st.container(border=True):

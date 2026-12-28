@@ -51,6 +51,8 @@ from data_loader import (
     META_FILE,
     RETURN_COLS,
     get_db_path,
+    get_parquet_dirs,
+    load_parquet_ohlcv,
     get_latest_business_date,
     is_krx_trading_day,
     fetch_kr_history_naver,
@@ -284,14 +286,75 @@ def compute_9period_returns(series_close: pd.Series) -> dict:
     }
 
 
-def _fetch_single_stock_returns(row_dict: dict, cutoff_ts: pd.Timestamp) -> dict:
-    """개별 종목의 네이버 fchart 일봉을 조회하여 9대 기간 수익률을 계산합니다."""
+def _load_db_close_map(cutoff_yyyymmdd: str) -> dict:
+    """중앙 SQLite DB(stock_daily_market)의 최근 일별 종가를 {code: Series(Date->Close)} 딕셔너리로 일괄 로드 (0.1초)."""
+    db_path = get_db_path()
+    if not db_path:
+        return {}
+    try:
+        conn = sqlite3.connect(db_path, timeout=3.0)
+        df = pd.read_sql_query(
+            "SELECT date, ticker, close FROM stock_daily_market WHERE market IN ('KOSPI', 'KOSDAQ') AND date <= ? AND close > 0 ORDER BY date ASC",
+            conn,
+            params=(cutoff_yyyymmdd,),
+        )
+        conn.close()
+        if df.empty:
+            return {}
+        df["ticker"] = df["ticker"].astype(str).str.strip().str.zfill(6)
+        df["Date"] = pd.to_datetime(df["date"].astype(str), format="%Y%m%d", errors="coerce")
+        df = df.dropna(subset=["Date"])
+        close_map = {}
+        for code, grp in df.groupby("ticker", sort=False):
+            s = grp.set_index("Date")["close"].astype(float)
+            close_map[code] = s[~s.index.duplicated(keep="last")]
+        return close_map
+    except Exception as e:
+        print(f"[build_master_data] DB 일별 델타 맵 로드 실패: {e}", flush=True)
+        return {}
+
+
+def _fetch_single_stock_returns(row_dict: dict, cutoff_ts: pd.Timestamp, hist_dir: str = None, db_close_map: dict = None) -> tuple:
+    """
+    개별 종목의 9대 기간 수익률을 하이브리드로 계산합니다.
+    - 1순위: 로컬/서버 historical/{code}.parquet + 중앙 DB 델타 병합 (네트워크 0회, ~1ms)
+    - 2순위: Parquet 미보유 종목은 네이버 fchart 일봉 조회
+    반환값: (result_dict, used_parquet_bool)
+    """
     code = row_dict["종목코드"]
     res = dict(row_dict)
-    df_h = fetch_kr_history_naver(code, count=300, timeout=4.0)
 
+    # 1순위: Parquet + DB 델타 하이브리드
+    if hist_dir:
+        df_pq = load_parquet_ohlcv(code, hist_dir=hist_dir)
+        if df_pq is not None and not df_pq.empty and "Close" in df_pq.columns:
+            s_close = df_pq["Close"].astype(float)
+            s_close = s_close[s_close.index <= cutoff_ts]
+            if db_close_map and code in db_close_map:
+                s_db = db_close_map[code]
+                if not s_close.empty:
+                    s_db_new = s_db[(s_db.index > s_close.index[-1]) & (s_db.index <= cutoff_ts)]
+                    if not s_db_new.empty:
+                        s_close = pd.concat([s_close, s_db_new]).sort_index()
+                else:
+                    s_close = s_db[s_db.index <= cutoff_ts]
+            # Parquet + DB 합산 후에도 최신 마감일과 갭이 있으면 네이버 최근 15일만 경량 보완
+            if not s_close.empty and s_close.index[-1] < cutoff_ts:
+                df_rec = fetch_kr_history_naver(code, count=15, timeout=3.0)
+                if df_rec is not None and not df_rec.empty:
+                    s_rec = df_rec["Close"][df_rec.index <= cutoff_ts]
+                    if not s_rec.empty:
+                        s_close = pd.concat([s_close, s_rec]).sort_index()
+                        s_close = s_close[~s_close.index.duplicated(keep="last")]
+            if len(s_close) >= 2:
+                res.update(compute_9period_returns(s_close))
+                if not res.get("현재가") or res["현재가"] <= 0:
+                    res["현재가"] = float(s_close.iloc[-1])
+                return res, True
+
+    # 2순위: Parquet 미보유 종목 -> 네이버 fchart 조회
+    df_h = fetch_kr_history_naver(code, count=300, timeout=4.0)
     if df_h is not None and not df_h.empty:
-        # 장중 미마감 캔들 제외: 최신 확정 영업일(cutoff_ts) 이하만 사용
         df_closed = df_h[df_h.index <= cutoff_ts]
         if len(df_closed) >= 2:
             df_h = df_closed
@@ -299,7 +362,6 @@ def _fetch_single_stock_returns(row_dict: dict, cutoff_ts: pd.Timestamp) -> dict
         rets = compute_9period_returns(df_h["Close"])
         res.update(rets)
 
-        # 종가/거래량이 비어 있으면 fchart 최신값으로 보정
         latest_close = float(df_h["Close"].iloc[-1])
         latest_vol = float(df_h["Volume"].iloc[-1]) if "Volume" in df_h.columns else 0.0
         if not res.get("현재가") or res["현재가"] <= 0:
@@ -311,7 +373,7 @@ def _fetch_single_stock_returns(row_dict: dict, cutoff_ts: pd.Timestamp) -> dict
     else:
         for c in RETURN_COLS:
             res[c] = np.nan
-    return res
+    return res, False
 
 
 def _compute_short_returns_from_db(df_uni: pd.DataFrame) -> pd.DataFrame:
@@ -368,21 +430,31 @@ def main(top_n: int = None, target_date: str = None, max_workers: int = 40) -> b
 
     effective_date = target_date
     cutoff_ts = pd.Timestamp(effective_date)
+    hist_dir = get_parquet_dirs().get("historical")
+    db_close_map = _load_db_close_map(effective_date.replace("-", "")) if hist_dir else {}
 
     df_target = df_uni.head(top_n).copy() if (top_n and top_n > 0) else df_uni.copy()
-    print(f"[build_master_data] 총 {len(df_target):,}개 종목 9대 기간 수익률 병렬 수집 시작 (기준일: {effective_date}, 출처: {source_name})...", flush=True)
+    pq_tag = f"Parquet({hist_dir}) + DB 델타 하이브리드" if hist_dir else "네이버 fchart"
+    print(f"[build_master_data] 총 {len(df_target):,}개 종목 9대 기간 수익률 수집 시작 (기준일: {effective_date}, 방식: {pq_tag})...", flush=True)
 
     records = df_target.to_dict("records")
     enriched = []
+    pq_hit_cnt = 0
     with ThreadPoolExecutor(max_workers=min(max_workers, max(len(records), 1))) as executor:
-        futures = [executor.submit(_fetch_single_stock_returns, rec, cutoff_ts) for rec in records]
+        futures = [
+            executor.submit(_fetch_single_stock_returns, rec, cutoff_ts, hist_dir, db_close_map)
+            for rec in records
+        ]
         for idx, fut in enumerate(futures, 1):
             try:
-                enriched.append(fut.result())
+                rec_out, used_pq = fut.result()
+                enriched.append(rec_out)
+                if used_pq:
+                    pq_hit_cnt += 1
             except Exception:
                 pass
-            if idx % 100 == 0 or idx == len(records):
-                print(f"  - 진행률: {idx:,} / {len(records):,} ({idx / len(records) * 100:.1f}%) [{time.time() - t0:.1f}s]", flush=True)
+            if idx % 200 == 0 or idx == len(records):
+                print(f"  - 진행률: {idx:,} / {len(records):,} (Parquet 히트: {pq_hit_cnt:,}) [{time.time() - t0:.1f}s]", flush=True)
 
     df_new = pd.DataFrame(enriched)
     if df_new.empty:
@@ -429,7 +501,8 @@ def main(top_n: int = None, target_date: str = None, max_workers: int = 40) -> b
     meta = {
         "target_date": effective_date,
         "updated_at": datetime.datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST"),
-        "source": source_name,
+        "source": f"{source_name} + Parquet({pq_hit_cnt:,}종목)" if pq_hit_cnt > 0 else source_name,
+        "parquet_hits": int(pq_hit_cnt),
         "total_stocks": int(len(df_new)),
         "kospi_count": int((df_new["시장"] == "KOSPI").sum()),
         "kosdaq_count": int((df_new["시장"] == "KOSDAQ").sum()),

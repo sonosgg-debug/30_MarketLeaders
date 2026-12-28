@@ -156,6 +156,151 @@ def get_kis_token_status():
     return {"available": False, "expires_at_str": None, "path": None}
 
 
+def get_parquet_dirs() -> dict:
+    """로컬(99 InvestingwithAI) 및 오라클 서버(/home/ubuntu/apps/data)의 일봉·수급 Parquet 폴더 탐색."""
+    parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    hist_candidates = [
+        os.path.join(parent_dir, "99 InvestingwithAI", "data", "historical"),
+        r"D:\AI Investing\99 InvestingwithAI\data\historical",
+        "/home/ubuntu/apps/data/historical",
+    ]
+    flow_candidates = [
+        os.path.join(parent_dir, "99 InvestingwithAI", "data", "investor_flow"),
+        r"D:\AI Investing\99 InvestingwithAI\data\investor_flow",
+        "/home/ubuntu/apps/data/investor_flow",
+    ]
+    hist_dir = next((p for p in hist_candidates if os.path.isdir(p)), None)
+    flow_dir = next((p for p in flow_candidates if os.path.isdir(p)), None)
+    return {"historical": hist_dir, "investor_flow": flow_dir}
+
+
+def get_parquet_status() -> dict:
+    """Parquet 일봉/수급 연동 상태 및 보유 종목 수를 반환합니다."""
+    dirs = get_parquet_dirs()
+    h_dir = dirs["historical"]
+    f_dir = dirs["investor_flow"]
+    h_cnt = sum(1 for f in os.listdir(h_dir) if f.endswith(".parquet")) if h_dir else 0
+    f_cnt = sum(1 for f in os.listdir(f_dir) if f.endswith(".parquet")) if f_dir else 0
+    return {
+        "available": h_cnt > 0,
+        "hist_count": h_cnt,
+        "flow_count": f_cnt,
+        "hist_dir": h_dir,
+        "flow_dir": f_dir,
+    }
+
+
+def load_parquet_ohlcv(code: str, hist_dir: str = None) -> pd.DataFrame:
+    """로컬/서버 historical/{code}.parquet 일봉 데이터를 고속 로드합니다."""
+    if not hist_dir:
+        hist_dir = get_parquet_dirs().get("historical")
+    if not hist_dir:
+        return pd.DataFrame()
+    pq_path = os.path.join(hist_dir, f"{str(code).strip().zfill(6)}.parquet")
+    if not os.path.exists(pq_path):
+        return pd.DataFrame()
+    try:
+        df = pd.read_parquet(pq_path)
+        if df is None or df.empty:
+            return pd.DataFrame()
+        if not isinstance(df.index, pd.DatetimeIndex):
+            if "Date" in df.columns:
+                df = df.set_index(pd.to_datetime(df["Date"]))
+            else:
+                df.index = pd.to_datetime(df.index)
+        if df.index.tz is not None:
+            df.index = df.index.tz_localize(None)
+        df = df.sort_index()
+        keep_cols = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in df.columns]
+        return df[keep_cols][~df.index.duplicated(keep="last")]
+    except Exception:
+        return pd.DataFrame()
+
+
+def load_db_stock_tail(code: str, after_date_yyyymmdd: str = None) -> pd.DataFrame:
+    """중앙 SQLite DB(stock_daily_market)에서 특정 종목의 최신 일별 종가/거래량 델타를 로드합니다."""
+    db_path = get_db_path()
+    if not db_path:
+        return pd.DataFrame()
+    try:
+        conn = sqlite3.connect(db_path, timeout=3.0)
+        if after_date_yyyymmdd:
+            q = "SELECT date, close, trading_volume FROM stock_daily_market WHERE ticker = ? AND date > ? AND close > 0 ORDER BY date ASC"
+            df = pd.read_sql_query(q, conn, params=(str(code).zfill(6), after_date_yyyymmdd))
+        else:
+            q = "SELECT date, close, trading_volume FROM stock_daily_market WHERE ticker = ? AND close > 0 ORDER BY date ASC"
+            df = pd.read_sql_query(q, conn, params=(str(code).zfill(6),))
+        conn.close()
+        if df.empty:
+            return pd.DataFrame()
+        df["Date"] = pd.to_datetime(df["date"].astype(str), format="%Y%m%d", errors="coerce")
+        df = df.dropna(subset=["Date"]).set_index("Date").sort_index()
+        out = pd.DataFrame({
+            "Close": pd.to_numeric(df["close"], errors="coerce"),
+            "Volume": pd.to_numeric(df["trading_volume"], errors="coerce").fillna(0.0),
+        })
+        return out.dropna(subset=["Close"])
+    except Exception:
+        return pd.DataFrame()
+
+
+def load_investor_flow(code: str, months: int = 6, **kwargs) -> tuple:
+    """
+    investor_flow/{code}.parquet에서 투자자별 수급(외국인/기관/개인/연기금/사모) 로드.
+    원본 단위(백만 원)를 억 원(/ 100.0)으로 변환하여 반환.
+    반환값: (df_flow_eok, summary_dict)
+    """
+    f_dir = get_parquet_dirs().get("investor_flow")
+    if not f_dir:
+        return pd.DataFrame(), {}
+    pq_path = os.path.join(f_dir, f"{str(code).strip().zfill(6)}.parquet")
+    if not os.path.exists(pq_path):
+        return pd.DataFrame(), {}
+    try:
+        df = pd.read_parquet(pq_path)
+        if df is None or df.empty:
+            return pd.DataFrame(), {}
+        if not isinstance(df.index, pd.DatetimeIndex):
+            df.index = pd.to_datetime(df.index)
+        if df.index.tz is not None:
+            df.index = df.index.tz_localize(None)
+        df = df.sort_index()
+
+        # 백만 원 -> 억 원 변환
+        flow_cols = [c for c in ["frgn", "orgn", "ind", "penfnd", "samo"] if c in df.columns]
+        df_eok = pd.DataFrame(index=df.index)
+        for c in flow_cols:
+            df_eok[c] = (pd.to_numeric(df[c], errors="coerce").fillna(0.0) / 100.0).round(2)
+
+        # 최근 5일 / 20일 누적 순매수 요약 (전체 기준)
+        tail5 = df_eok.tail(5)
+        tail20 = df_eok.tail(20)
+        summary = {
+            "latest_date": df_eok.index[-1].strftime("%Y-%m-%d"),
+            "frgn_5d": round(float(tail5["frgn"].sum()), 1) if "frgn" in tail5 else 0.0,
+            "orgn_5d": round(float(tail5["orgn"].sum()), 1) if "orgn" in tail5 else 0.0,
+            "ind_5d": round(float(tail5["ind"].sum()), 1) if "ind" in tail5 else 0.0,
+            "frgn_20d": round(float(tail20["frgn"].sum()), 1) if "frgn" in tail20 else 0.0,
+            "orgn_20d": round(float(tail20["orgn"].sum()), 1) if "orgn" in tail20 else 0.0,
+            "penfnd_20d": round(float(tail20["penfnd"].sum()), 1) if "penfnd" in tail20 else 0.0,
+            "samo_20d": round(float(tail20["samo"].sum()), 1) if "samo" in tail20 else 0.0,
+        }
+
+        cutoff = pd.Timestamp((datetime.datetime.now(KST) - datetime.timedelta(days=int(months * 30.5))).strftime("%Y-%m-%d"))
+        df_sliced = df_eok[df_eok.index >= cutoff].copy()
+        if len(df_sliced) < 2:
+            df_sliced = df_eok.tail(60).copy()
+
+        # 선택 기간 누적 순매수 계산
+        for c in flow_cols:
+            df_sliced[f"{c}_cum"] = df_sliced[c].cumsum().round(1)
+
+        return df_sliced, summary
+    except Exception as e:
+        print(f"[data_loader] investor_flow {code} 로드 실패: {e}")
+        return pd.DataFrame(), {}
+
+
 # ==========================================
 # 2. KST 타임존 및 KRX 거래일 안전 판별
 # ==========================================
@@ -486,8 +631,26 @@ def load_stock_history(code: str, market: str = "KOSPI", months: int = 12, **kwa
     start_date_full = (datetime.datetime.now(KST) - datetime.timedelta(days=int(months * 31 + 210))).strftime("%Y-%m-%d")
     cutoff_date = pd.Timestamp((datetime.datetime.now(KST) - datetime.timedelta(days=int(months * 30.5))).strftime("%Y-%m-%d"))
 
-    # 1. 개별 종목 주가 수집 (1순위: 네이버 fchart, 2순위: FDR)
-    df_hist = fetch_kr_history_naver(clean_code, count=trading_days_needed)
+    # 1. 개별 종목 주가 수집 (1순위: Parquet + 중앙 DB 델타 하이브리드, 2순위: 네이버 fchart, 3순위: FDR)
+    df_hist = load_parquet_ohlcv(clean_code)
+    if df_hist is not None and not df_hist.empty:
+        last_pq_date = df_hist.index[-1].strftime("%Y%m%d")
+        df_delta = load_db_stock_tail(clean_code, after_date_yyyymmdd=last_pq_date)
+        if not df_delta.empty:
+            df_hist = pd.concat([df_hist, df_delta], axis=0)
+            df_hist = df_hist[~df_hist.index.duplicated(keep="last")].sort_index()
+        # DB 이후에도 최신 마감일과 갭이 있으면 네이버 최근 15일만 경량 보완
+        expected_biz = pd.Timestamp(get_latest_business_date())
+        if df_hist.index[-1] < expected_biz:
+            df_recent = fetch_kr_history_naver(clean_code, count=15)
+            if df_recent is not None and not df_recent.empty:
+                df_recent = df_recent[df_recent.index <= expected_biz]
+                if not df_recent.empty:
+                    df_hist = pd.concat([df_hist, df_recent], axis=0)
+                    df_hist = df_hist[~df_hist.index.duplicated(keep="last")].sort_index()
+
+    if df_hist is None or df_hist.empty or len(df_hist) < 5:
+        df_hist = fetch_kr_history_naver(clean_code, count=trading_days_needed)
     if (df_hist is None or df_hist.empty or len(df_hist) < 5) and fdr is not None:
         try:
             df_fdr = fdr.DataReader(clean_code, start_date_full)
