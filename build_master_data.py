@@ -278,6 +278,7 @@ def compute_9period_returns(series_close: pd.Series) -> dict:
         "3D(%)": _ret(3),
         "1W(%)": _ret(5),
         "2W(%)": _ret(10),
+        "3W(%)": _ret(15),
         "1M(%)": _ret(21),
         "3M(%)": _ret(63),
         "6M(%)": _ret(126),
@@ -396,7 +397,7 @@ def _compute_short_returns_from_db(df_uni: pd.DataFrame) -> pd.DataFrame:
             return df_uni
         latest = piv.iloc[-1]
         short_map = {}
-        for col_name, offset in [("1D(%)", 1), ("3D(%)", 3), ("1W(%)", 5), ("2W(%)", 10)]:
+        for col_name, offset in [("1D(%)", 1), ("3D(%)", 3), ("1W(%)", 5), ("2W(%)", 10), ("3W(%)", 15)]:
             if len(piv) >= offset + 1:
                 past = piv.iloc[-(offset + 1)]
                 ret = ((latest / past) - 1.0) * 100.0

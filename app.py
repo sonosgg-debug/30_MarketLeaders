@@ -73,7 +73,7 @@ STANDARD_CHART_THEME = {
     "hover_border": "#475569",
 }
 
-RETURN_PERIODS = ["1D", "3D", "1W", "2W", "1M", "3M", "6M", "YTD", "1Y"]
+RETURN_PERIODS = ["1D", "3D", "1W", "2W", "3W", "1M", "3M", "6M", "YTD", "1Y"]
 RETURN_COLS = [f"{p}(%)" for p in RETURN_PERIODS]
 
 SCOPE_OPTIONS = {
@@ -1011,7 +1011,7 @@ with tab_heatmap:
         paper_bgcolor=STANDARD_CHART_THEME["paper_bgcolor"],
         plot_bgcolor=STANDARD_CHART_THEME["plot_bgcolor"],
         title=dict(
-            text=f"<b>🔥 상위 {len(df_hm)}개 종목 9대 기간 수익률 히트맵 (주도주 연속성 진단)</b>",
+            text=f"<b>🔥 상위 {len(df_hm)}개 종목 10대 기간 수익률 히트맵 (주도주 연속성 진단)</b>",
             font=dict(color=STANDARD_CHART_THEME["text_main"], size=14),
             x=0.5,
             xanchor="center",
@@ -1219,7 +1219,7 @@ with col_c2:
         paper_bgcolor=STANDARD_CHART_THEME["paper_bgcolor"],
         plot_bgcolor=STANDARD_CHART_THEME["plot_bgcolor"],
         title=dict(
-            text=f"<b>📈 9대 기간별 수익률 프로필 ({chosen_name})</b>",
+            text=f"<b>📈 10대 기간별 수익률 프로필 ({chosen_name})</b>",
             font=dict(color=STANDARD_CHART_THEME["text_main"], size=14),
             x=0.5,
             xanchor="center",

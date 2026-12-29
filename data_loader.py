@@ -68,7 +68,7 @@ os.makedirs(CACHE_DIR, exist_ok=True)
 MASTER_FILE = os.path.join(CURRENT_DIR, "stock_master_data.csv")
 META_FILE = os.path.join(CURRENT_DIR, "stock_master_meta.json")
 
-RETURN_PERIODS = ["1D", "3D", "1W", "2W", "1M", "3M", "6M", "YTD", "1Y"]
+RETURN_PERIODS = ["1D", "3D", "1W", "2W", "3W", "1M", "3M", "6M", "YTD", "1Y"]
 RETURN_COLS = [f"{p}(%)" for p in RETURN_PERIODS]
 
 # 한국거래소(KRX) 정규 휴장일 및 법정 공휴일 (2024~2027)
