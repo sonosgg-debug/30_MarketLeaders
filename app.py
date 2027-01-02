@@ -311,23 +311,32 @@ def get_cached_stock_data(target_date_key: str, force_refresh: bool = False, top
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def get_cached_stock_history(code: str, market: str, months: int = 12):
+def get_cached_stock_history(code: str, market: str, months: int = 12, start_date: str = None, end_date: str = None):
     try:
-        return data_loader.load_stock_history(code=code, market=market, months=months)
+        return data_loader.load_stock_history(code=code, market=market, months=months, start_date=start_date, end_date=end_date)
     except Exception as e:
         print(f"[app] get_cached_stock_history 오류: {e}")
         return pd.DataFrame(), pd.DataFrame(), 0.0, {}
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def get_cached_investor_flow(code: str, months: int = 6):
+def get_cached_investor_flow(code: str, months: int = 6, start_date: str = None, end_date: str = None):
     try:
         fn = getattr(data_loader, "load_investor_flow", None)
         if fn:
-            return fn(code=code, months=months)
+            return fn(code=code, months=months, start_date=start_date, end_date=end_date)
     except Exception as e:
         print(f"[app] get_cached_investor_flow 오류: {e}")
     return pd.DataFrame(), {}
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def get_cached_custom_period_data(df_universe: pd.DataFrame, start_date: str, end_date: str):
+    try:
+        return data_loader.compute_custom_period_returns(df_universe, start_date=start_date, end_date=end_date)
+    except Exception as e:
+        print(f"[app] get_cached_custom_period_data 오류: {e}")
+        return pd.DataFrame(), start_date, end_date, 0
 
 
 # ==========================================
@@ -339,6 +348,10 @@ if "force_reload" not in st.session_state:
     st.session_state.force_reload = False
 if "force_reload_top_n" not in st.session_state:
     st.session_state.force_reload_top_n = None
+if "custom_start_date" not in st.session_state or "custom_end_date" not in st.session_state:
+    _latest_dt = datetime.datetime.strptime(data_loader.get_latest_business_date(), "%Y-%m-%d").date()
+    st.session_state.custom_end_date = _latest_dt
+    st.session_state.custom_start_date = _latest_dt - datetime.timedelta(days=30)
 
 
 # ==========================================
@@ -439,12 +452,70 @@ with st.sidebar:
         help="종목명 또는 6자리 종목코드로 필터링합니다.",
     )
 
-    selected_period = st.selectbox(
-        "📅 수익률 기준 기간",
-        options=RETURN_PERIODS,
-        index=2,  # 기본값: 1W
-        help="랭킹 정렬 및 요약 지표의 기준이 되는 수익률 기간을 선택합니다.",
+    query_mode = st.radio(
+        "📅 조회 방식",
+        options=["⚡ 최신 프리셋", "📆 지정 기간"],
+        index=0,
+        horizontal=True,
+        help="최신 마감일 기준 10대 기간 프리셋 또는 원하는 시작일~종료일 구간 수익률 랭킹을 선택합니다.",
     )
+    is_custom_mode = (query_mode == "📆 지정 기간")
+
+    if not is_custom_mode:
+        selected_period = st.selectbox(
+            "📅 수익률 기준 기간",
+            options=RETURN_PERIODS,
+            index=2,  # 기본값: 1W
+            help="랭킹 정렬 및 요약 지표의 기준이 되는 수익률 기간을 선택합니다.",
+        )
+        custom_start_date = st.session_state.custom_start_date
+        custom_end_date = st.session_state.custom_end_date
+    else:
+        selected_period = "지정기간"
+        _max_biz_dt = datetime.datetime.strptime(data_loader.get_latest_business_date(), "%Y-%m-%d").date()
+        _min_dt = datetime.date(2015, 1, 2)
+
+        dc1, dc2 = st.columns(2)
+        with dc1:
+            custom_start_date = st.date_input(
+                "시작일",
+                value=st.session_state.custom_start_date,
+                min_value=_min_dt,
+                max_value=_max_biz_dt,
+            )
+        with dc2:
+            custom_end_date = st.date_input(
+                "종료일",
+                value=min(st.session_state.custom_end_date, _max_biz_dt),
+                min_value=_min_dt,
+                max_value=_max_biz_dt,
+            )
+        st.session_state.custom_start_date = custom_start_date
+        st.session_state.custom_end_date = custom_end_date
+
+        # 빠른 구간 프리셋
+        qp1, qp2, qp3 = st.columns(3)
+        with qp1:
+            if st.button("최근 1M", use_container_width=True, help="최근 1개월 구간 설정"):
+                st.session_state.custom_start_date = _max_biz_dt - datetime.timedelta(days=30)
+                st.session_state.custom_end_date = _max_biz_dt
+                st.rerun()
+        with qp2:
+            if st.button("전월", use_container_width=True, help="직전 달 1일~말일 구간 설정"):
+                first_this_m = _max_biz_dt.replace(day=1)
+                last_prev_m = first_this_m - datetime.timedelta(days=1)
+                first_prev_m = last_prev_m.replace(day=1)
+                st.session_state.custom_start_date = first_prev_m
+                st.session_state.custom_end_date = last_prev_m
+                st.rerun()
+        with qp3:
+            if st.button("전년 연간", use_container_width=True, help="직전 연도 1월~12월 구간 설정"):
+                prev_yr = _max_biz_dt.year - 1
+                st.session_state.custom_start_date = datetime.date(prev_yr, 1, 2)
+                st.session_state.custom_end_date = datetime.date(prev_yr, 12, 30)
+                st.rerun()
+
+        st.caption("💡 지정 기간 모드는 Parquet 보유 주요 종목(시총 상위 약 1,073개)을 초고속 계산합니다.")
 
     sort_direction = st.radio(
         "↕️ 정렬 기준",
@@ -599,8 +670,31 @@ if search_keyword.strip():
 filtered_total_cnt = len(df_work)
 
 # 5) 선택 기간 & 상승/하락률 정렬 및 TOP N 슬라이싱
-sort_col = f"{selected_period}(%)"
 sort_asc = "하락률" in sort_direction
+actual_start_str = str(custom_start_date)
+actual_end_str = str(custom_end_date)
+custom_trading_days = 0
+
+if is_custom_mode:
+    if custom_start_date >= custom_end_date:
+        st.warning("⚠️ **조회 기간 오류**: `시작일`은 `종료일`보다 이전 날짜로 선택해 주세요.")
+        st.stop()
+    with st.spinner(f"📆 지정 기간({custom_start_date} ~ {custom_end_date}) 종목별 수익률을 계산하고 있습니다..."):
+        df_custom, actual_start_str, actual_end_str, custom_trading_days = get_cached_custom_period_data(
+            df_work, str(custom_start_date), str(custom_end_date)
+        )
+    if df_custom.empty:
+        st.warning(
+            f"⚠️ 지정하신 기간({custom_start_date} ~ {custom_end_date})에 유효한 일봉 데이터가 있는 종목이 없습니다. "
+            "휴장일 구간이 아닌지 또는 기간을 조금 넓혀서 다시 조회해 주세요."
+        )
+        st.stop()
+    df_work = df_custom
+    filtered_total_cnt = len(df_work)
+    sort_col = "지정기간(%)"
+else:
+    sort_col = f"{selected_period}(%)"
+
 df_sorted = df_work.dropna(subset=[sort_col]).sort_values(by=sort_col, ascending=sort_asc).reset_index(drop=True)
 
 # 수익률이 NaN인 종목이 검색되었을 경우 하단에 보존
@@ -643,12 +737,22 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+if is_custom_mode:
+    period_meta_html = (
+        f"조회 구간: <span style='color: #38bdf8; font-weight: 700;'>{actual_start_str} ~ {actual_end_str}</span> "
+        f"<span style='color: #94a3b8;'>({custom_trading_days}거래일)</span> &nbsp;|&nbsp; "
+    )
+    sort_badge_txt = f"지정기간 {sort_direction.split()[1]} {rank_label}"
+else:
+    period_meta_html = f"기준 영업일: <span style='color: #38bdf8; font-weight: 600;'>{data_date}</span>{mkt_status_tag} &nbsp;|&nbsp; "
+    sort_badge_txt = f"{selected_period} {sort_direction.split()[1]} {rank_label}"
+
 st.markdown(
     f"<div style='text-align: center; font-size: 0.85rem; color: #94a3b8; margin-bottom: 12px; line-height: 1.7;'>"
-    f"기준 영업일: <span style='color: #38bdf8; font-weight: 600;'>{data_date}</span>{mkt_status_tag} &nbsp;|&nbsp; "
+    f"{period_meta_html}"
     f"시장: <span style='color: #f8fafc; font-weight: 700;'>{market_choice}</span> &nbsp;|&nbsp; "
     f"범위: <span style='color: #fbbf24; font-weight: 600;'>{scope_label}</span> &nbsp;|&nbsp; "
-    f"정렬: <span style='color: #f87171; font-weight: 700;'>{selected_period} {sort_direction.split()[1]} {rank_label}</span> &nbsp;|&nbsp; "
+    f"정렬: <span style='color: #f87171; font-weight: 700;'>{sort_badge_txt}</span> &nbsp;|&nbsp; "
     f"출처: <span style='color: #cbd5e1;'>{source_txt}</span>"
     f"</div>",
     unsafe_allow_html=True,
@@ -672,7 +776,8 @@ top_cnt = len(df_display)
 valid_scope_rets = df_work[sort_col].dropna()
 up_ratio = (valid_scope_rets > 0).mean() * 100.0 if len(valid_scope_rets) > 0 else 0.0
 avg_top_ret = df_display[sort_col].dropna().mean() if top_cnt > 0 else 0.0
-avg_top_tval_eok = df_display["거래대금(억)"].dropna().mean() if top_cnt > 0 else 0.0
+tval_kpi_col = "일평균거래대금(억)" if is_custom_mode else "거래대금(억)"
+avg_top_tval_eok = df_display[tval_kpi_col].dropna().mean() if top_cnt > 0 else 0.0
 
 if top_cnt > 0 and pd.notna(df_display[sort_col].iloc[0]):
     top1_name = str(df_display["종목명"].iloc[0])
@@ -722,16 +827,28 @@ with col_k4:
 # ==========================================
 col_tbl_hdr, col_dl_area = st.columns([6.5, 3.5], vertical_alignment="bottom")
 with col_tbl_hdr:
+    tbl_sub = (
+        f"{market_choice} · {actual_start_str}~{actual_end_str} {sort_direction.split()[1]} {rank_label}"
+        if is_custom_mode
+        else f"{market_choice} · {selected_period} {sort_direction.split()[1]} {rank_label}"
+    )
     st.markdown(
-        f"<div class='section-header'>📋 종목별 수익률 비교 테이블 ({market_choice} · {selected_period} {sort_direction.split()[1]} {rank_label})</div>",
+        f"<div class='section-header'>📋 종목별 수익률 비교 테이블 ({tbl_sub})</div>",
         unsafe_allow_html=True,
     )
 
-# 테이블 표시 컬럼 정의 (요청된 16개 핵심 항목 + 순위)
-table_cols = [
-    "순위", "종목코드", "종목명", "시장",
-    "시가총액(억)", "현재가", "거래량", "거래대금(억)",
-] + RETURN_COLS
+# 테이블 표시 컬럼 정의
+if is_custom_mode:
+    table_cols = [
+        "순위", "종목코드", "종목명", "시장",
+        "시가총액(억)", "시작가", "종료가",
+        "지정기간(%)", "구간최고(%)", "구간MDD(%)", "일평균거래대금(억)",
+    ]
+else:
+    table_cols = [
+        "순위", "종목코드", "종목명", "시장",
+        "시가총액(억)", "현재가", "거래량", "거래대금(억)",
+    ] + RETURN_COLS
 
 df_table_view = df_display[table_cols].copy()
 
@@ -739,15 +856,22 @@ with col_dl_area:
     clean_date = str(data_date).replace("-", "")
     mkt_tag = "KOSPI" if "KOSPI" in market_choice else ("KOSDAQ" if "KOSDAQ" in market_choice else "ALL")
     dir_tag = "UP" if not sort_asc else "DOWN"
-    base_fname = f"KRX_Returns_{mkt_tag}_{selected_period}_{dir_tag}_TOP{rank_limit}_{clean_date}"
+    if is_custom_mode:
+        s_clean = actual_start_str.replace("-", "")
+        e_clean = actual_end_str.replace("-", "")
+        base_fname = f"KRX_Custom_{mkt_tag}_{s_clean}_{e_clean}_{dir_tag}_TOP{rank_limit}"
+        xls_period_lbl = f"{actual_start_str}~{actual_end_str}"
+    else:
+        base_fname = f"KRX_Returns_{mkt_tag}_{selected_period}_{dir_tag}_TOP{rank_limit}_{clean_date}"
+        xls_period_lbl = selected_period
 
     csv_bytes = data_loader.create_csv_download(df_table_view)
     excel_bytes = data_loader.create_excel_download(
         df_table_view,
         market_label=market_choice,
-        period_label=selected_period,
+        period_label=xls_period_lbl,
         sort_label=sort_direction.split()[1],
-        target_date=data_date,
+        target_date=actual_end_str if is_custom_mode else data_date,
     )
     col_dl1, col_dl2 = st.columns(2)
     with col_dl1:
@@ -780,6 +904,12 @@ column_config = {
     "현재가": st.column_config.NumberColumn("현재가", format="%,.0f 원", width=95),
     "거래량": st.column_config.NumberColumn("거래량", format="%,.0f", width=95),
     "거래대금(억)": st.column_config.NumberColumn("거래대금(억)", format="%,.1f 억", width=102),
+    "시작가": st.column_config.NumberColumn("시작가", format="%,.0f 원", width=95),
+    "종료가": st.column_config.NumberColumn("종료가", format="%,.0f 원", width=95),
+    "지정기간(%)": st.column_config.NumberColumn("지정기간(%)", format="%+.2f%%", width=95),
+    "구간최고(%)": st.column_config.NumberColumn("구간최고(%)", format="%+.2f%%", width=95),
+    "구간MDD(%)": st.column_config.NumberColumn("구간MDD(%)", format="%+.2f%%", width=95),
+    "일평균거래대금(억)": st.column_config.NumberColumn("일평균거래대금(억)", format="%,.1f 억", width=120),
 }
 for rc in RETURN_COLS:
     short_lbl = rc.replace("(%)", "")
@@ -883,10 +1013,25 @@ with tab_overview:
         )
         st.plotly_chart(fig_rank, use_container_width=True)
 
-    # [차트 B] 단기(1W) vs 중기(1M) 모멘텀 버블 맵 (버블 크기 = 거래대금)
+    # [차트 B] 모멘텀 포지션 맵 (프리셋: 단기 vs 중기 / 지정 기간: 구간 MDD vs 지정기간 수익률)
     with col_ov2:
-        x_col = "3M(%)" if selected_period in ("3M", "6M", "YTD", "1Y") else "1M(%)"
-        y_col = "1M(%)" if selected_period in ("3M", "6M", "YTD", "1Y") else "1W(%)"
+        if is_custom_mode:
+            x_col = "구간MDD(%)"
+            y_col = "지정기간(%)"
+            tval_col_bubble = "일평균거래대금(억)"
+            chart_b_title = f"<b>🧭 리스크-리턴 맵 (구간 MDD vs 지정기간 수익률 · 버블=일평균거래대금)</b>"
+            x_axis_title = "구간 최대낙폭 MDD (%)"
+            y_axis_title = f"지정기간 수익률 ({actual_start_str}~{actual_end_str}, %)"
+            caption_b = "우상단: 낮은 낙폭 + 높은 수익률(효율적 주도주) | 좌상단: 고변동성 급등주 | 좌하단: 변동성 큰 약세주"
+        else:
+            x_col = "3M(%)" if selected_period in ("3M", "6M", "YTD", "1Y") else "1M(%)"
+            y_col = "1M(%)" if selected_period in ("3M", "6M", "YTD", "1Y") else "1W(%)"
+            tval_col_bubble = "거래대금(억)"
+            chart_b_title = f"<b>🧭 모멘텀 포지션 맵 ({x_col.replace('(%)','')} vs {y_col.replace('(%)','')} · 버블=거래대금)</b>"
+            x_axis_title = f"중기 추세 {x_col}"
+            y_axis_title = f"단기 탄력 {y_col}"
+            caption_b = "우상단(1사분면): 중기+단기 동반 강세(주도주) | 좌상단(2사분면): 바닥 반등·신규 테마 초기 | 우하단(4사분면): 상승 후 숨고르기(눌림목)"
+
         df_scat = df_display.dropna(subset=[x_col, y_col]).copy()
 
         fig_mom = go.Figure()
@@ -896,8 +1041,8 @@ with tab_overview:
             sub = df_scat[df_scat["시장"] == mkt_name]
             if sub.empty:
                 continue
-            # 버블 크기 정규화 (8 ~ 34px)
-            tval_sqrt = np.sqrt(sub["거래대금(억)"].clip(lower=1.0))
+            # 버블 크기 정규화 (9 ~ 33px)
+            tval_sqrt = np.sqrt(sub[tval_col_bubble].clip(lower=1.0))
             max_s = max(float(tval_sqrt.max()), 1.0)
             sizes = 9 + (tval_sqrt / max_s) * 24
 
@@ -917,7 +1062,7 @@ with tab_overview:
                         line=dict(width=1, color="#f8fafc"),
                     ),
                     customdata=np.stack(
-                        [sub["종목코드"], sub["시가총액(억)"], sub["거래대금(억)"], sub[sort_col]],
+                        [sub["종목코드"], sub["시가총액(억)"], sub[tval_col_bubble], sub[sort_col]],
                         axis=-1,
                     ),
                     hovertemplate=(
@@ -937,7 +1082,7 @@ with tab_overview:
             paper_bgcolor=STANDARD_CHART_THEME["paper_bgcolor"],
             plot_bgcolor=STANDARD_CHART_THEME["plot_bgcolor"],
             title=dict(
-                text=f"<b>🧭 모멘텀 포지션 맵 ({x_col.replace('(%)','')} vs {y_col.replace('(%)','')} · 버블=거래대금)</b>",
+                text=chart_b_title,
                 font=dict(color=STANDARD_CHART_THEME["text_main"], size=14),
                 x=0.5,
                 xanchor="center",
@@ -963,20 +1108,20 @@ with tab_overview:
             margin=dict(l=45, r=25, t=84, b=40),
             height=430,
             xaxis=dict(
-                title=f"중기 추세 {x_col}",
+                title=x_axis_title,
                 gridcolor=STANDARD_CHART_THEME["grid_color"],
                 linecolor=STANDARD_CHART_THEME["border_color"],
                 tickfont=dict(color=STANDARD_CHART_THEME["text_muted"], size=11),
             ),
             yaxis=dict(
-                title=f"단기 탄력 {y_col}",
+                title=y_axis_title,
                 gridcolor=STANDARD_CHART_THEME["grid_color"],
                 linecolor=STANDARD_CHART_THEME["border_color"],
                 tickfont=dict(color=STANDARD_CHART_THEME["text_muted"], size=11),
             ),
         )
         st.plotly_chart(fig_mom, use_container_width=True)
-        st.caption("우상단(1사분면): 중기+단기 동반 강세(주도주) | 좌상단(2사분면): 바닥 반등·신규 테마 초기 | 우하단(4사분면): 상승 후 숨고르기(눌림목)")
+        st.caption(caption_b)
 
 with tab_heatmap:
     df_hm = df_display.head(25).copy()
@@ -1053,22 +1198,37 @@ with col_sel1:
     st.session_state.selected_stock_code = chosen_code
 
 with col_sel2:
+    if is_custom_mode:
+        chart_period_options = ["지정 기간", "3개월", "6개월", "1년", "3년"]
+        default_chart_idx = 0
+    else:
+        chart_period_options = ["3개월", "6개월", "1년", "3년"]
+        default_chart_idx = 2
     chart_period_label = st.radio(
         "차트 조회 기간",
-        options=["3개월", "6개월", "1년", "3년"],
-        index=2,
+        options=chart_period_options,
+        index=default_chart_idx,
         horizontal=True,
         help="상세 시계열 차트 및 벤치마크 비교 기간을 설정합니다.",
     )
-    chart_months = {"3개월": 3, "6개월": 6, "1년": 12, "3년": 36}[chart_period_label]
+    use_custom_chart_window = (chart_period_label == "지정 기간")
+    chart_months = {"지정 기간": 12, "3개월": 3, "6개월": 6, "1년": 12, "3년": 36}[chart_period_label]
 
 target_row = df_display[df_display["종목코드"] == chosen_code].iloc[0]
 chosen_name = str(target_row["종목명"])
 chosen_market = str(target_row["시장"])
 
 with st.spinner(f"'{chosen_name}({chosen_code})' 시계열 주가 및 벤치마크 비교 데이터를 불러오는 중..."):
-    df_hist, df_bm, mdd_val, stats = get_cached_stock_history(chosen_code, chosen_market, months=chart_months)
-    df_flow, flow_summary = get_cached_investor_flow(chosen_code, months=min(chart_months, 12))
+    if use_custom_chart_window:
+        df_hist, df_bm, mdd_val, stats = get_cached_stock_history(
+            chosen_code, chosen_market, months=12, start_date=actual_start_str, end_date=actual_end_str
+        )
+        df_flow, flow_summary = get_cached_investor_flow(
+            chosen_code, months=12, start_date=actual_start_str, end_date=actual_end_str
+        )
+    else:
+        df_hist, df_bm, mdd_val, stats = get_cached_stock_history(chosen_code, chosen_market, months=chart_months)
+        df_flow, flow_summary = get_cached_investor_flow(chosen_code, months=min(chart_months, 12))
 
 # 6열 상세 지표 카드
 with st.container(border=True):
